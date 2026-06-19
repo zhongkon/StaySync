@@ -1,0 +1,11 @@
+# secrets & local state
+.env
+cursor.txt
+
+# build output
+/staysync
+/gateway
+*.exe
+
+# OS
+.DS_Store
