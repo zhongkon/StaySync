@@ -41,8 +41,11 @@ func New(cfg Config) *Adapter {
 }
 
 // Authorize creates (or reactivates) an iBSG account for the room.
-//   login  = room number
-//   passwd = guest surname  (the "room number + surname" captive-portal pattern)
+//
+//	login  = room number
+//	passwd = guest surname  (the "room number + surname" captive-portal pattern)
+//	expire = end-of-DepartDate Unix timestamp (safety net; checkout movement also revokes)
+//
 // Adjust the credential scheme to match how your iBSG portal collects login fields.
 func (a *Adapter) Authorize(ctx context.Context, g state.Guest) error {
 	login := sanitize(g.RoomID, 24)
@@ -52,10 +55,11 @@ func (a *Adapter) Authorize(ctx context.Context, g state.Guest) error {
 	}
 	passwd := sanitize(g.Surname, 24)
 	if passwd == "" {
-		passwd = sanitize(g.BookRef, 24) // fallback when surname is blank
+		passwd = sanitize(g.BookRef, 24)
 	}
+	expire := departExpire(g.DepartDate)
 
-	status, body, err := a.create(ctx, login, passwd)
+	status, body, err := a.create(ctx, login, passwd, expire)
 	if err != nil {
 		return err
 	}
@@ -63,7 +67,7 @@ func (a *Adapter) Authorize(ctx context.Context, g state.Guest) error {
 	case http.StatusCreated: // 201 — new account
 		return nil
 	case http.StatusConflict: // 409 — account exists (room turnover): reactivate + refresh passwd
-		return a.setState(ctx, login, true, passwd)
+		return a.setState(ctx, login, true, passwd, expire)
 	default:
 		return fmt.Errorf("ibsg create room=%s: http %d: %s", login, status, body)
 	}
@@ -75,11 +79,10 @@ func (a *Adapter) Revoke(ctx context.Context, roomID string) error {
 	if len(login) < 3 {
 		return nil
 	}
-	if err := a.setState(ctx, login, false, ""); err != nil {
+	if err := a.setState(ctx, login, false, "", 0); err != nil {
 		return err
 	}
-	// Best-effort: drop currently connected devices so internet stops immediately
-	// rather than at next re-auth. Failures here are logged, not fatal.
+	// Best-effort: drop currently connected devices so internet stops immediately.
 	sessions, err := a.onlineByLogin(ctx, login)
 	if err != nil {
 		a.cfg.Logger.Printf("ibsg: list sessions room=%s: %v", login, err)
@@ -94,6 +97,17 @@ func (a *Adapter) Revoke(ctx context.Context, roomID string) error {
 		}
 	}
 	return nil
+}
+
+// SetPassword updates the password for an existing room account without revoking
+// the session — used by the admin UI when a different guest name is selected.
+func (a *Adapter) SetPassword(ctx context.Context, roomID, password string) error {
+	login := sanitize(roomID, 24)
+	if len(login) < 3 {
+		return nil
+	}
+	passwd := sanitize(password, 24)
+	return a.setState(ctx, login, true, passwd, 0)
 }
 
 // Ping verifies reachability + host allowlisting via GET /manager/policy/.
@@ -111,7 +125,7 @@ func (a *Adapter) Ping(ctx context.Context) error {
 	return nil
 }
 
-func (a *Adapter) create(ctx context.Context, login, passwd string) (int, string, error) {
+func (a *Adapter) create(ctx context.Context, login, passwd string, expire int64) (int, string, error) {
 	payload := map[string]any{
 		"policy": a.cfg.Policy,
 		"login":  login,
@@ -120,18 +134,22 @@ func (a *Adapter) create(ctx context.Context, login, passwd string) (int, string
 	if a.cfg.Concurrent > 0 {
 		payload["concurrent"] = a.cfg.Concurrent
 	}
+	if expire > 0 {
+		payload["expire"] = expire
+	}
 	return a.do(ctx, http.MethodPost, "/manager/account/", payload)
 }
 
-// setState toggles an account active/inactive. The doc lists PATCH but the
-// working example uses PUT, so we use PUT.
-func (a *Adapter) setState(ctx context.Context, login string, active bool, passwd string) error {
+func (a *Adapter) setState(ctx context.Context, login string, active bool, passwd string, expire int64) error {
 	payload := map[string]any{
 		"login": login,
 		"state": active,
 	}
 	if passwd != "" {
 		payload["passwd"] = passwd
+	}
+	if expire > 0 {
+		payload["expire"] = expire
 	}
 	status, body, err := a.do(ctx, http.MethodPut, "/manager/account/", payload)
 	if err != nil {
@@ -149,8 +167,6 @@ type onlineUser struct {
 	MAC   string `json:"mac"`
 }
 
-// onlineByLogin returns live sessions for an account login.
-// The API returns a nested array: [[ {session}, {session} ]].
 func (a *Adapter) onlineByLogin(ctx context.Context, login string) ([]onlineUser, error) {
 	path := "/authentication/login/?login=" + url.QueryEscape(login)
 	status, body, err := a.do(ctx, http.MethodGet, path, nil)
@@ -208,6 +224,19 @@ func (a *Adapter) do(ctx context.Context, method, path string, payload any) (int
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, strings.TrimSpace(string(b)), nil
+}
+
+// departExpire converts a YYYY-MM-DD checkout date to a Unix timestamp at
+// end-of-day UTC, used as the iBSG account expiry safety net.
+func departExpire(date string) int64 {
+	if date == "" {
+		return 0
+	}
+	t, err := time.Parse("2006-01-02", date)
+	if err != nil {
+		return 0
+	}
+	return t.UTC().Add(24*time.Hour - time.Second).Unix()
 }
 
 // sanitize trims and rune-safely caps a string at max characters.

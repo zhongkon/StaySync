@@ -22,11 +22,6 @@ const (
 )
 
 // MovementItem is one cpmsfoh_GetMovements_MovementItem row.
-// XML element local-names are matched namespace-agnostically by the decoder.
-//
-// NOTE: field set verified against the sample payload in pmsfoh_GetMovements.txt.
-// Re-check once you see real sandbox responses; add fields (e.g. RoomMove/OldRoom)
-// as your logic needs them.
 type MovementItem struct {
 	TransID              int64  `xml:"TransID"`
 	EntryType            int    `xml:"EntryType"`
@@ -38,10 +33,42 @@ type MovementItem struct {
 	Salutation           string `xml:"Salutation"`
 	Forename             string `xml:"Forename"`
 	Surname              string `xml:"Surname"`
+	DepartureDate        string `xml:"DepartureDate"` // YYYY-MM-DD; absent on some movement types
 	AlarmTime            string `xml:"AlarmTime"`
 	InterfacePostingMode string `xml:"InterfacePostingMode"`
 	ProfileNationality   string `xml:"ProfileNationality"`
 
-	// Old room for EntryRoomMove (30). Parsed from the nested RoomMove/OldRoom block.
+	// Old room for EntryRoomMove (30).
 	OldRoomID string `xml:"RoomMove>OldRoom>RoomID"`
+}
+
+// BookingItem is one guest from a pmsbkg_BookingSearch result (one item per guest).
+type BookingItem struct {
+	BookRef       string
+	RoomID        string
+	Forename      string
+	Surname       string
+	ArrivalDate   string // YYYY-MM-DD (trimmed from dateTime)
+	DepartureDate string // YYYY-MM-DD
+}
+
+// bookingSearchResp is the internal XML decode target for pmsbkg_BookingSearchResponse.
+type bookingSearchResp struct {
+	Reservations []bookingReservation `xml:"Body>pmsbkg_BookingSearchResponse>SearchResults>Reservations>Reservation"`
+}
+
+type bookingReservation struct {
+	RoomId    string         `xml:"RoomId"`
+	BookRef   string         `xml:"BookRef"`
+	Arrival   string         `xml:"Arrival"`   // 2006-01-02T15:04:05
+	Departure string         `xml:"Departure"` // 2006-01-02T15:04:05
+	Contact   bookingProfile `xml:"Contact"`
+	Guests    struct {
+		Items []bookingProfile `xml:"Guest"`
+	} `xml:"Guests"`
+}
+
+type bookingProfile struct {
+	Forename string `xml:"Forename"`
+	Surname  string `xml:"Surname"`
 }

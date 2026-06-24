@@ -2,40 +2,49 @@ package poller
 
 import (
 	"context"
+	"fmt"
 	"log"
-	"os"
-	"strconv"
-	"strings"
 	"time"
 
+	"github.com/visioncyberport/staysync/internal/admin"
 	"github.com/visioncyberport/staysync/internal/gateway"
 	"github.com/visioncyberport/staysync/internal/rezlynx"
 	"github.com/visioncyberport/staysync/internal/state"
 )
 
+const loginBackoff = 2 * time.Minute // wait between login retries to avoid account lockout
+
 type Poller struct {
-	Client     *rezlynx.Client
-	Adapter    gateway.Adapter
-	Store      *state.Store
-	Interval   time.Duration
-	CursorFile string
-	Logger     *log.Logger
+	Client            *rezlynx.Client
+	Adapter           gateway.Adapter
+	Store             state.Store
+	Cursor            CursorStore
+	Registry          *admin.Registry // may be nil in tests / dry-run without admin UI
+	Interval          time.Duration
+	ReconcileInterval time.Duration // 0 = disabled
+	Logger            *log.Logger
 
 	session string
 }
 
 func (p *Poller) Run(ctx context.Context) error {
-	cursor, err := p.loadCursor()
+	cursor, err := p.Cursor.Load(ctx)
 	if err != nil {
 		return err
 	}
 
+	// Restore registry from the local state store first — no PMS call needed.
+	// This succeeds even if PMS is temporarily unreachable at startup.
+	if err := p.seedInHouse(ctx); err != nil {
+		p.Logger.Printf("WARNING: registry seed failed (continuing): %v", err)
+	}
+
+	if err := p.ensureSession(ctx); err != nil {
+		return err
+	}
+
 	if cursor == 0 {
-		// First run: learn the current last TransID (-1 returns the last record)
-		// so we only react to NEW movements instead of replaying all history.
-		if err := p.ensureSession(ctx); err != nil {
-			return err
-		}
+		// First run: prime cursor to current position so we don't replay history.
 		items, err := p.Client.GetMovements(ctx, p.session, -1)
 		if err != nil {
 			return err
@@ -45,15 +54,24 @@ func (p *Poller) Run(ctx context.Context) error {
 				cursor = it.TransID
 			}
 		}
-		p.saveCursor(cursor)
+		if err := p.Cursor.Save(ctx, cursor); err != nil {
+			p.Logger.Printf("save cursor: %v", err)
+		}
 		p.Logger.Printf("primed cursor at TransID=%d", cursor)
-		// TODO (initial state sync): call pmsbkg_BookingSearch for today's
-		// ArrivalDate to seed guests already in-house, so existing stays get
-		// internet immediately on a fresh deploy.
 	}
 
 	ticker := time.NewTicker(p.Interval)
 	defer ticker.Stop()
+
+	// Reconcile ticker fires on a separate (slower) cadence; nil channel = disabled.
+	var reconcileCh <-chan time.Time
+	if p.ReconcileInterval > 0 {
+		rt := time.NewTicker(p.ReconcileInterval)
+		defer rt.Stop()
+		reconcileCh = rt.C
+		p.Logger.Printf("reconciliation enabled every %s", p.ReconcileInterval)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -64,8 +82,120 @@ func (p *Poller) Run(ctx context.Context) error {
 				p.Logger.Printf("poll error: %v", err)
 				p.session = "" // force re-login on next tick
 			}
+		case <-reconcileCh:
+			if err := p.reconcile(ctx); err != nil {
+				p.Logger.Printf("reconcile error: %v", err)
+				p.session = "" // force re-login on next tick
+			}
 		}
 	}
+}
+
+// seedInHouse populates the in-memory registry from the persistent state store.
+// Called on every startup because the registry starts empty after each restart.
+// Uses the local state store (no PMS call needed) — StaySync maintains staysync_rooms
+// through every movement, so it is always the authoritative source of in-house guests.
+func (p *Poller) seedInHouse(ctx context.Context) error {
+	snapshot := p.Store.Snapshot()
+	p.Logger.Printf("seedInHouse: %d guest(s) in local store", len(snapshot))
+	for _, g := range snapshot {
+		p.Logger.Printf("seedInHouse: room=%s book=%s guest=%q %q depart=%s",
+			g.RoomID, g.BookRef, g.Forename, g.Surname, g.DepartDate)
+		if p.Registry != nil {
+			p.Registry.AddGuest(g.RoomID, g.BookRef, g.Forename, g.Surname, g.DepartDate, false)
+		}
+		if err := p.Adapter.Authorize(ctx, g); err != nil {
+			p.Logger.Printf("seed authorize room=%s: %v", g.RoomID, err)
+		}
+	}
+	p.Logger.Printf("seedInHouse: registry seeded with %d guest(s)", len(snapshot))
+	return nil
+}
+
+// reconcile compares PMS in-house guests (via BookingSearch) against the local store
+// and fixes any drift: authorizes guests that PMS has but StaySync missed, and revokes
+// rooms that PMS no longer considers in-house.
+func (p *Poller) reconcile(ctx context.Context) error {
+	if err := p.ensureSession(ctx); err != nil {
+		return err
+	}
+
+	pmsItems, err := p.Client.BookingSearch(ctx, p.session)
+	if err != nil {
+		return fmt.Errorf("BookingSearch: %w", err)
+	}
+
+	// Build PMS room map — one entry per room (first guest listed is the lead).
+	pmsRooms := make(map[string]rezlynx.BookingItem, len(pmsItems))
+	for _, it := range pmsItems {
+		if it.RoomID == "" {
+			continue
+		}
+		if _, seen := pmsRooms[it.RoomID]; !seen {
+			pmsRooms[it.RoomID] = it
+		}
+	}
+
+	// Build local room map from the persistent state store.
+	localSnap := p.Store.Snapshot()
+	localRooms := make(map[string]state.Guest, len(localSnap))
+	for _, g := range localSnap {
+		localRooms[g.RoomID] = g
+	}
+
+	// Safety guard: if PMS returned 0 rooms but we have local guests, something is wrong
+	// (e.g. empty hotel is extremely unlikely). Skip removals to avoid mass-revoking on error.
+	if len(pmsRooms) == 0 && len(localRooms) > 0 {
+		p.Logger.Printf("reconcile SKIP — PMS returned 0 rooms but local has %d; skipping removals", len(localRooms))
+		return nil
+	}
+
+	added, removed := 0, 0
+
+	// PMS has a guest that StaySync missed → authorize.
+	for roomID, pm := range pmsRooms {
+		if _, ok := localRooms[roomID]; ok {
+			continue
+		}
+		g := state.Guest{
+			RoomID:     roomID,
+			BookRef:    pm.BookRef,
+			Forename:   pm.Forename,
+			Surname:    pm.Surname,
+			DepartDate: pm.DepartureDate,
+		}
+		p.Logger.Printf("reconcile ADD room=%s book=%s guest=%q %q depart=%s",
+			roomID, pm.BookRef, pm.Forename, pm.Surname, pm.DepartureDate)
+		if p.Registry != nil {
+			p.Registry.AddGuest(g.RoomID, g.BookRef, g.Forename, g.Surname, g.DepartDate, false)
+		}
+		p.Store.Set(g)
+		if err := p.Adapter.Authorize(ctx, g); err != nil {
+			p.Logger.Printf("reconcile authorize room=%s: %v", roomID, err)
+		}
+		added++
+	}
+
+	// StaySync has a room that PMS no longer considers in-house → revoke.
+	for roomID, lg := range localRooms {
+		if _, ok := pmsRooms[roomID]; ok {
+			continue
+		}
+		p.Logger.Printf("reconcile REMOVE room=%s book=%s guest=%q %q (not in PMS)",
+			roomID, lg.BookRef, lg.Forename, lg.Surname)
+		if p.Registry != nil {
+			p.Registry.RemoveRoom(roomID)
+		}
+		p.Store.Delete(roomID)
+		if err := p.Adapter.Revoke(ctx, roomID); err != nil {
+			p.Logger.Printf("reconcile revoke room=%s: %v", roomID, err)
+		}
+		removed++
+	}
+
+	p.Logger.Printf("reconcile done — pms=%d local=%d added=%d removed=%d",
+		len(pmsRooms), len(localRooms), added, removed)
+	return nil
 }
 
 func (p *Poller) tick(ctx context.Context, cursor *int64) error {
@@ -76,24 +206,32 @@ func (p *Poller) tick(ctx context.Context, cursor *int64) error {
 	if err != nil {
 		return err
 	}
+	if len(items) > 0 {
+		p.Logger.Printf("poll: %d new movement(s) since TransID=%d", len(items), *cursor)
+	}
 	for _, it := range items {
+		p.Logger.Printf("movement TransID=%d EntryType=%d room=%s book=%s guest=%q %q",
+			it.TransID, it.EntryType, it.RoomID, it.BookRef, it.Forename, it.Surname)
 		p.handle(ctx, it)
 		if it.TransID > *cursor {
 			*cursor = it.TransID
 		}
 	}
 	if len(items) > 0 {
-		p.saveCursor(*cursor)
+		if err := p.Cursor.Save(ctx, *cursor); err != nil {
+			p.Logger.Printf("save cursor: %v", err)
+		}
 	}
 	return nil
 }
 
 func (p *Poller) handle(ctx context.Context, it rezlynx.MovementItem) {
 	g := state.Guest{
-		RoomID:   it.RoomID,
-		BookRef:  it.BookRef,
-		Forename: it.Forename,
-		Surname:  it.Surname,
+		RoomID:     it.RoomID,
+		BookRef:    it.BookRef,
+		Forename:   it.Forename,
+		Surname:    it.Surname,
+		DepartDate: it.DepartureDate,
 	}
 
 	switch it.EntryType {
@@ -102,6 +240,11 @@ func (p *Poller) handle(ctx context.Context, it rezlynx.MovementItem) {
 		rezlynx.EntryCheckOutReversed:
 		if g.RoomID == "" {
 			return
+		}
+		// EntryRoomCheckIn / EntryRoomAllocated signal a fresh booking — clear previous guests.
+		resetRoom := it.EntryType == rezlynx.EntryRoomCheckIn || it.EntryType == rezlynx.EntryRoomAllocated
+		if p.Registry != nil {
+			p.Registry.AddGuest(g.RoomID, g.BookRef, g.Forename, g.Surname, g.DepartDate, resetRoom)
 		}
 		p.Store.Set(g)
 		if err := p.Adapter.Authorize(ctx, g); err != nil {
@@ -113,20 +256,28 @@ func (p *Poller) handle(ctx context.Context, it rezlynx.MovementItem) {
 		if g.RoomID == "" {
 			return
 		}
+		if p.Registry != nil {
+			p.Registry.RemoveRoom(g.RoomID)
+		}
 		p.Store.Delete(g.RoomID)
 		if err := p.Adapter.Revoke(ctx, g.RoomID); err != nil {
 			p.Logger.Printf("revoke room=%s: %v", g.RoomID, err)
 		}
 
 	case rezlynx.EntryRoomMove:
-		// Revoke the old room, authorize the new one.
 		if it.OldRoomID != "" {
+			if p.Registry != nil {
+				p.Registry.MoveRoom(it.OldRoomID, g.RoomID)
+			}
 			p.Store.Delete(it.OldRoomID)
 			if err := p.Adapter.Revoke(ctx, it.OldRoomID); err != nil {
 				p.Logger.Printf("revoke (move) room=%s: %v", it.OldRoomID, err)
 			}
 		}
 		if g.RoomID != "" {
+			if p.Registry != nil {
+				p.Registry.AddGuest(g.RoomID, g.BookRef, g.Forename, g.Surname, g.DepartDate, false)
+			}
 			p.Store.Set(g)
 			if err := p.Adapter.Authorize(ctx, g); err != nil {
 				p.Logger.Printf("authorize (move) room=%s: %v", g.RoomID, err)
@@ -145,6 +296,12 @@ func (p *Poller) ensureSession(ctx context.Context) error {
 	}
 	sid, err := p.Client.LogIn(ctx)
 	if err != nil {
+		p.Logger.Printf("Rezlynx login failed: %v — retrying in %s", err, loginBackoff)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(loginBackoff):
+		}
 		return err
 	}
 	p.session = sid
@@ -160,25 +317,4 @@ func (p *Poller) logout(ctx context.Context) {
 		p.Logger.Printf("logout: %v", err)
 	}
 	p.session = ""
-}
-
-func (p *Poller) loadCursor() (int64, error) {
-	b, err := os.ReadFile(p.CursorFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	v, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-	if err != nil {
-		return 0, nil
-	}
-	return v, nil
-}
-
-func (p *Poller) saveCursor(v int64) {
-	if err := os.WriteFile(p.CursorFile, []byte(strconv.FormatInt(v, 10)), 0o644); err != nil {
-		p.Logger.Printf("save cursor: %v", err)
-	}
 }
