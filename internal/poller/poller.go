@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"time"
 
 	"github.com/visioncyberport/staysync/internal/admin"
@@ -21,10 +22,31 @@ type Poller struct {
 	Cursor            CursorStore
 	Registry          *admin.Registry // may be nil in tests / dry-run without admin UI
 	Interval          time.Duration
-	ReconcileInterval time.Duration // 0 = disabled
+	ReconcileInterval time.Duration   // 0 = disabled
+	ReconcileNow      chan struct{}    // send to trigger an immediate reconcile; must be buffered(1)
 	Logger            *log.Logger
 
+	// Atomic metrics — incremented by the poll loop; read by the license reporter.
+	CheckinsTotal  int64 // atomic
+	CheckoutsTotal int64 // atomic
+	MovementsTotal int64 // atomic
+	ReconcileRuns  int64 // atomic
+
 	session string
+}
+
+// TriggerReconcile requests an immediate reconcile without waiting for the timer.
+// Returns false if a reconcile is already pending (channel full).
+func (p *Poller) TriggerReconcile() bool {
+	if p.ReconcileNow == nil {
+		return false
+	}
+	select {
+	case p.ReconcileNow <- struct{}{}:
+		return true
+	default:
+		return false // already queued
+	}
 }
 
 func (p *Poller) Run(ctx context.Context) error {
@@ -85,7 +107,13 @@ func (p *Poller) Run(ctx context.Context) error {
 		case <-reconcileCh:
 			if err := p.reconcile(ctx); err != nil {
 				p.Logger.Printf("reconcile error: %v", err)
-				p.session = "" // force re-login on next tick
+				p.session = ""
+			}
+		case <-p.ReconcileNow:
+			p.Logger.Printf("reconcile: manual trigger")
+			if err := p.reconcile(ctx); err != nil {
+				p.Logger.Printf("reconcile (manual) error: %v", err)
+				p.session = ""
 			}
 		}
 	}
@@ -125,15 +153,13 @@ func (p *Poller) reconcile(ctx context.Context) error {
 		return fmt.Errorf("BookingSearch: %w", err)
 	}
 
-	// Build PMS room map — one entry per room (first guest listed is the lead).
-	pmsRooms := make(map[string]rezlynx.BookingItem, len(pmsItems))
+	// Build PMS room map — all guests per room; first entry is the lead (Contact).
+	pmsRooms := make(map[string][]rezlynx.BookingItem, len(pmsItems))
 	for _, it := range pmsItems {
 		if it.RoomID == "" {
 			continue
 		}
-		if _, seen := pmsRooms[it.RoomID]; !seen {
-			pmsRooms[it.RoomID] = it
-		}
+		pmsRooms[it.RoomID] = append(pmsRooms[it.RoomID], it)
 	}
 
 	// Build local room map from the persistent state store.
@@ -153,21 +179,25 @@ func (p *Poller) reconcile(ctx context.Context) error {
 	added, removed := 0, 0
 
 	// PMS has a guest that StaySync missed → authorize.
-	for roomID, pm := range pmsRooms {
+	for roomID, pmList := range pmsRooms {
 		if _, ok := localRooms[roomID]; ok {
 			continue
 		}
+		pm0 := pmList[0]
 		g := state.Guest{
 			RoomID:     roomID,
-			BookRef:    pm.BookRef,
-			Forename:   pm.Forename,
-			Surname:    pm.Surname,
-			DepartDate: pm.DepartureDate,
+			BookRef:    pm0.BookRef,
+			Forename:   pm0.Forename,
+			Surname:    pm0.Surname,
+			DepartDate: pm0.DepartureDate,
 		}
-		p.Logger.Printf("reconcile ADD room=%s book=%s guest=%q %q depart=%s",
-			roomID, pm.BookRef, pm.Forename, pm.Surname, pm.DepartureDate)
+		p.Logger.Printf("reconcile ADD room=%s book=%s %d guest(s) lead=%q %q depart=%s",
+			roomID, pm0.BookRef, len(pmList), pm0.Forename, pm0.Surname, pm0.DepartureDate)
 		if p.Registry != nil {
 			p.Registry.AddGuest(g.RoomID, g.BookRef, g.Forename, g.Surname, g.DepartDate, false)
+			for _, pm := range pmList[1:] {
+				p.Registry.AddGuest(g.RoomID, "", pm.Forename, pm.Surname, "", false)
+			}
 		}
 		p.Store.Set(g)
 		if err := p.Adapter.Authorize(ctx, g); err != nil {
@@ -179,7 +209,7 @@ func (p *Poller) reconcile(ctx context.Context) error {
 	// StaySync has a room that PMS no longer considers in-house → revoke.
 	for roomID, lg := range localRooms {
 		if _, ok := pmsRooms[roomID]; ok {
-			continue
+			continue // still in PMS, keep it
 		}
 		p.Logger.Printf("reconcile REMOVE room=%s book=%s guest=%q %q (not in PMS)",
 			roomID, lg.BookRef, lg.Forename, lg.Surname)
@@ -195,6 +225,7 @@ func (p *Poller) reconcile(ctx context.Context) error {
 
 	p.Logger.Printf("reconcile done — pms=%d local=%d added=%d removed=%d",
 		len(pmsRooms), len(localRooms), added, removed)
+	atomic.AddInt64(&p.ReconcileRuns, 1)
 	return nil
 }
 
@@ -213,6 +244,7 @@ func (p *Poller) tick(ctx context.Context, cursor *int64) error {
 		p.Logger.Printf("movement TransID=%d EntryType=%d room=%s book=%s guest=%q %q",
 			it.TransID, it.EntryType, it.RoomID, it.BookRef, it.Forename, it.Surname)
 		p.handle(ctx, it)
+		atomic.AddInt64(&p.MovementsTotal, 1)
 		if it.TransID > *cursor {
 			*cursor = it.TransID
 		}
@@ -247,6 +279,7 @@ func (p *Poller) handle(ctx context.Context, it rezlynx.MovementItem) {
 			p.Registry.AddGuest(g.RoomID, g.BookRef, g.Forename, g.Surname, g.DepartDate, resetRoom)
 		}
 		p.Store.Set(g)
+		atomic.AddInt64(&p.CheckinsTotal, 1)
 		if err := p.Adapter.Authorize(ctx, g); err != nil {
 			p.Logger.Printf("authorize room=%s: %v", g.RoomID, err)
 		}
@@ -260,6 +293,7 @@ func (p *Poller) handle(ctx context.Context, it rezlynx.MovementItem) {
 			p.Registry.RemoveRoom(g.RoomID)
 		}
 		p.Store.Delete(g.RoomID)
+		atomic.AddInt64(&p.CheckoutsTotal, 1)
 		if err := p.Adapter.Revoke(ctx, g.RoomID); err != nil {
 			p.Logger.Printf("revoke room=%s: %v", g.RoomID, err)
 		}

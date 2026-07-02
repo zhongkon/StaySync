@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/visioncyberport/staysync/internal/license"
 )
 
 // PasswordSetter is satisfied by ibsg.Adapter and gateway.LogAdapter.
@@ -29,6 +31,10 @@ type Server struct {
 	ApplyIBSG func(cfg IBSGSettings) error
 	// PingIBSG tests reachability of the given base URL without changing the live adapter.
 	PingIBSG func(baseURL string) error
+	// TriggerResync requests an immediate PMS reconciliation; returns false if already queued.
+	TriggerResync func() bool
+	// LicenseVerifier verifies a license key; nil = verification disabled (dev mode).
+	LicenseVerifier func(key string) (*license.Payload, error)
 }
 
 var (
@@ -55,6 +61,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/logs", s.auth(RoleIT, s.handleLogs))
 	mux.HandleFunc("/api/settings/ibsg/ping", s.auth(RoleIT, s.handleIBSGPing))
 	mux.HandleFunc("/api/settings/ibsg", s.auth(RoleIT, s.handleIBSGSettings))
+	mux.HandleFunc("/api/settings/license", s.auth(RoleIT, s.handleLicenseSettings))
+	mux.HandleFunc("/api/resync", s.auth("", s.handleResync))
 
 	return mux
 }
@@ -184,6 +192,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 // ── rooms API (unchanged logic) ───────────────────────────────────────────────
 
 type roomJSON struct {
+	PasswordOverride string `json:"passwordOverride"`
 	RoomID      string      `json:"roomID"`
 	BookRef     string      `json:"bookRef"`
 	DepartDate  string      `json:"departDate"`
@@ -211,6 +220,7 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 		out = append(out, roomJSON{
 			RoomID: room.RoomID, BookRef: room.BookRef, DepartDate: room.DepartDate,
 			Guests: guests, SelectedIdx: room.SelectedIdx, Password: room.Password(),
+			PasswordOverride: room.PasswordOverride,
 		})
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -235,6 +245,8 @@ func (s *Server) handleRoom(w http.ResponseWriter, r *http.Request) {
 		s.handleSelect(w, r, roomID)
 	case "reset":
 		s.handleReset(w, r, roomID)
+	case "password":
+		s.handlePasswordOverride(w, r, roomID)
 	default:
 		http.NotFound(w, r)
 	}
@@ -264,6 +276,8 @@ func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request, roomID str
 }
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request, roomID string) {
+	// Clear any manual override so Password() returns the selected guest's surname.
+	s.Registry.ClearOverride(roomID)
 	entry, ok := s.Registry.Get(roomID)
 	if !ok {
 		jsonErr(w, "room not found", http.StatusNotFound)
@@ -279,6 +293,50 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request, roomID stri
 	}
 	s.audit(r, sess(r).Username, "room_reset", roomID, "", true)
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "password": pwd})
+}
+
+func (s *Server) handleResync(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	queued := false
+	if s.TriggerResync != nil {
+		queued = s.TriggerResync()
+	}
+	s.audit(r, sess(r).Username, "resync", "", "", true)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "queued": queued})
+}
+
+func (s *Server) handlePasswordOverride(w http.ResponseWriter, r *http.Request, roomID string) {
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonErr(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	override := strings.TrimSpace(req.Password)
+	entry, ok := s.Registry.SetPasswordOverride(roomID, override)
+	if !ok {
+		jsonErr(w, "room not found", http.StatusNotFound)
+		return
+	}
+	pwd := entry.Password()
+	if s.Setter != nil {
+		if err := s.Setter.SetPassword(r.Context(), roomID, pwd); err != nil {
+			s.Logger.Printf("admin password-override room=%s: %v", roomID, err)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+	detail := "override"
+	if override == "" {
+		detail = "override_cleared"
+	}
+	s.audit(r, sess(r).Username, "room_password", roomID, detail, true)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "password": pwd, "passwordOverride": override})
 }
 
 // ── user management API (IT only) ─────────────────────────────────────────────
@@ -524,6 +582,92 @@ func (s *Server) handleIBSGPing(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": "เชื่อมต่อสำเร็จ"})
 }
 
+// ── license settings API (IT only) ───────────────────────────────────────────
+
+type licenseStatusJSON struct {
+	Valid    bool   `json:"valid"`
+	Licensee string `json:"licensee,omitempty"`
+	SiteID   string `json:"siteID,omitempty"`
+	Issued   string `json:"issued,omitempty"`
+	KeyMask  string `json:"keyMask,omitempty"` // first 12 chars + "…"
+	Error    string `json:"error,omitempty"`
+}
+
+func maskKey(key string) string {
+	if len(key) <= 12 {
+		return key
+	}
+	return key[:12] + "…"
+}
+
+func (s *Server) licenseStatus() licenseStatusJSON {
+	if s.SettingsStore == nil {
+		return licenseStatusJSON{Error: "settings store ไม่ได้กำหนดค่า"}
+	}
+	key, err := s.SettingsStore.LoadLicense()
+	if err != nil {
+		return licenseStatusJSON{Error: "ยังไม่ได้ใส่ license key"}
+	}
+	if s.LicenseVerifier == nil {
+		return licenseStatusJSON{Valid: true, KeyMask: maskKey(key), Error: "verification disabled (dev mode)"}
+	}
+	p, verifyErr := s.LicenseVerifier(key)
+	if verifyErr != nil {
+		return licenseStatusJSON{KeyMask: maskKey(key), Error: verifyErr.Error()}
+	}
+	return licenseStatusJSON{
+		Valid:    true,
+		Licensee: p.Licensee,
+		SiteID:   p.SiteID,
+		Issued:   p.Issued,
+		KeyMask:  maskKey(key),
+	}
+}
+
+func (s *Server) handleLicenseSettings(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet:
+		_ = json.NewEncoder(w).Encode(s.licenseStatus())
+
+	case http.MethodPost:
+		var req struct {
+			Key string `json:"key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			jsonErr(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		req.Key = strings.TrimSpace(req.Key)
+		if req.Key == "" {
+			jsonErr(w, "key ต้องไม่ว่างเปล่า", http.StatusBadRequest)
+			return
+		}
+
+		// Verify before saving.
+		if s.LicenseVerifier != nil {
+			if _, err := s.LicenseVerifier(req.Key); err != nil {
+				s.audit(r, sess(r).Username, "license_set", "", "invalid: "+err.Error(), false)
+				jsonErr(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+
+		if s.SettingsStore != nil {
+			if err := s.SettingsStore.SaveLicense(req.Key); err != nil {
+				s.Logger.Printf("save license: %v", err)
+				jsonErr(w, "บันทึกไม่สำเร็จ: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		s.audit(r, sess(r).Username, "license_set", "", "ok", true)
+		_ = json.NewEncoder(w).Encode(s.licenseStatus())
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 // ── audit log API (IT only) ───────────────────────────────────────────────────
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -597,7 +741,7 @@ const loginHTML = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>StaySync — เข้าสู่ระบบ</title>
+<title>Vision StaySync — เข้าสู่ระบบ</title>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#edf2f7;min-height:100vh;display:flex;align-items:center;justify-content:center}
@@ -615,7 +759,7 @@ button:hover{background:#2c5282}
 </head>
 <body>
 <div class="card">
-  <div class="logo">StaySync</div>
+  <div class="logo">Vision StaySync</div>
   <div class="sub">ระบบจัดการผู้ใช้อินเทอร์เน็ต</div>
   {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
   <form method="POST" action="/login">
@@ -638,7 +782,7 @@ const appHTML = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>StaySync</title>
+<title>Vision StaySync</title>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f2f5;color:#1a202c;min-height:100vh}
@@ -659,6 +803,8 @@ nav{background:#1a365d;color:#fff;height:52px;display:flex;align-items:center;pa
 .toolbar input:focus{border-color:#4299e1}
 .btn-sm{padding:.38rem .85rem;background:#edf2f7;border:1px solid #e2e8f0;border-radius:6px;font-size:.8rem;font-weight:600;color:#4a5568;cursor:pointer}
 .btn-sm:hover{background:#e2e8f0}
+.btn-resync{background:#ebf8ff;border-color:#bee3f8;color:#2b6cb0}.btn-resync:hover{background:#bee3f8}
+.btn-resync:disabled{opacity:.5;cursor:not-allowed}
 .last-upd{margin-left:auto;font-size:.75rem;color:#a0aec0}
 
 .main{padding:1.1rem 1.25rem}
@@ -679,6 +825,12 @@ nav{background:#1a365d;color:#fff;height:52px;display:flex;align-items:center;pa
 .pwd-lbl{font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:#718096;min-width:68px}
 .pwd-val{flex:1;font-family:monospace;font-size:.92rem;background:#edf2f7;padding:.28rem .65rem;border-radius:5px}
 .pwd-eye{background:none;border:none;cursor:pointer;padding:.2rem;font-size:.95rem;color:#718096;line-height:1}
+.ovr-badge{display:inline-block;font-size:.65rem;font-weight:700;background:#f6ad55;color:#7b341e;border-radius:4px;padding:.1rem .35rem;vertical-align:middle;margin-left:.3rem;text-transform:uppercase;letter-spacing:.05em}
+.ovr-row{margin-top:.5rem;display:flex;gap:.4rem;align-items:center}
+.ovr-inp{flex:1;padding:.32rem .6rem;border:1px solid #e2e8f0;border-radius:6px;font-size:.85rem;font-family:monospace;outline:none}
+.ovr-inp:focus{border-color:#9f7aea}
+.btn-purple{background:#805ad5;color:#fff}.btn-purple:hover{background:#6b46c1}
+.btn-gray{background:#a0aec0;color:#fff}.btn-gray:hover{background:#718096}
 .actions{margin-top:.75rem;display:flex;gap:.45rem;flex-wrap:wrap}
 .btn{padding:.38rem .85rem;border-radius:6px;font-size:.78rem;font-weight:700;border:none;cursor:pointer;transition:background .15s,opacity .15s}
 .btn:disabled{opacity:.4;cursor:not-allowed}
@@ -767,10 +919,11 @@ tr.row-disabled td{opacity:.55}
 <script>var ME = {{.UserJSON}};</script>
 
 <nav>
-  <span class="nav-brand">StaySync</span>
+  <span class="nav-brand">Vision StaySync</span>
   <button class="tab-btn active" onclick="showTab('rooms',this)">&#127968; ห้อง</button>
   <button class="tab-btn" id="tab-users" onclick="showTab('users',this)" style="display:none">&#128100; ผู้ใช้</button>
   <button class="tab-btn" id="tab-settings" onclick="showTab('settings',this)" style="display:none">&#9881; ตั้งค่า</button>
+  <button class="tab-btn" id="tab-license" onclick="showTab('license',this)" style="display:none">&#128273; ใบอนุญาต</button>
   <button class="tab-btn" id="tab-logs" onclick="showTab('logs',this)" style="display:none">&#128196; บันทึก</button>
   <div class="nav-right">
     <span class="user-badge" id="user-badge"></span>
@@ -783,6 +936,7 @@ tr.row-disabled td{opacity:.55}
   <div class="toolbar">
     <input id="q" type="search" placeholder="ค้นหาห้อง / ชื่อ...">
     <button class="btn-sm" onclick="loadRooms()">&#8635; รีเฟรช</button>
+    <button class="btn-sm btn-resync" id="btn-resync" onclick="doResync()">&#8644; Resync จาก PMS</button>
     <div class="last-upd" id="last-upd"></div>
   </div>
   <div class="main">
@@ -854,6 +1008,47 @@ tr.row-disabled td{opacity:.55}
   </div>
 </div>
 
+<!-- License section (IT only) -->
+<div id="sec-license" class="section">
+  <div class="main">
+    <div class="set-card" style="max-width:580px">
+      <h2>&#128273; ใบอนุญาตซอฟต์แวร์</h2>
+      <p class="set-desc">ตรวจสอบและลงทะเบียน license key สำหรับ Vision StaySync</p>
+
+      <!-- Status banner -->
+      <div id="lic-banner" style="border-radius:8px;padding:.75rem 1rem;margin-bottom:1.25rem;font-size:.88rem;font-weight:600;display:flex;align-items:center;gap:.6rem;background:#edf2f7;color:#4a5568">
+        <span id="lic-icon">&#9679;</span>
+        <span id="lic-status-txt">กำลังโหลด…</span>
+      </div>
+
+      <!-- Details (shown when valid) -->
+      <div id="lic-details" style="display:none;background:#f0fff4;border:1px solid #9ae6b4;border-radius:8px;padding:.85rem 1rem;margin-bottom:1.25rem;font-size:.88rem">
+        <div style="display:grid;grid-template-columns:110px 1fr;gap:.3rem .75rem">
+          <span style="color:#718096;font-weight:700">ชื่อลูกค้า</span><span id="lic-licensee"></span>
+          <span style="color:#718096;font-weight:700">Site ID</span><span id="lic-site"></span>
+          <span style="color:#718096;font-weight:700">วันออก</span><span id="lic-issued"></span>
+          <span style="color:#718096;font-weight:700">Key</span><span id="lic-keymask" style="font-family:monospace;font-size:.82rem"></span>
+        </div>
+      </div>
+
+      <div class="set-field">
+        <label>License Key</label>
+        <div style="display:flex;gap:.4rem">
+          <input id="lic-key" type="password" placeholder="วางรหัส license ที่นี่" autocomplete="off" style="flex:1">
+          <button class="btn btn-sm" onclick="toggleLicKey()" id="lic-eye" title="แสดง/ซ่อน">&#128584;</button>
+        </div>
+        <div class="set-hint">License key ออกโดย Vision CyberPort — ติดต่อเราเพื่อขอ key</div>
+      </div>
+
+      <div id="lic-save-status" class="set-status"></div>
+
+      <div class="set-actions">
+        <button class="btn btn-blue" onclick="saveLicense()">&#10003; บันทึก License Key</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Audit log section (IT only) -->
 <div id="sec-logs" class="section">
   <div class="main">
@@ -906,6 +1101,7 @@ var hidden = {};
   if (ME.role === 'it') {
     document.getElementById('tab-users').style.display = '';
     document.getElementById('tab-settings').style.display = '';
+    document.getElementById('tab-license').style.display = '';
     document.getElementById('tab-logs').style.display = '';
   }
   loadRooms();
@@ -919,6 +1115,7 @@ function showTab(name, btn) {
   btn.classList.add('active');
   if (name === 'users') loadUsers();
   if (name === 'settings') loadSettings();
+  if (name === 'license') loadLicense();
   if (name === 'logs') loadLogs(true);
 }
 
@@ -942,6 +1139,24 @@ async function loadRooms() {
   } catch(e) { toast('โหลดข้อมูลห้องล้มเหลว: ' + e.message, 'err'); }
 }
 
+async function doResync() {
+  var btn = document.getElementById('btn-resync');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ กำลัง resync…'; }
+  try {
+    var resp = await fetch('/api/resync', {method: 'POST'});
+    var d = await resp.json();
+    if (!d.ok) throw new Error('ไม่สำเร็จ');
+    toast(d.queued ? 'Resync จาก PMS เริ่มแล้ว — จะรีเฟรชใน 5 วินาที' : 'Resync กำลังดำเนินการอยู่แล้ว', 'ok');
+    setTimeout(function() { loadRooms(); }, 5000);
+  } catch(e) {
+    toast('Resync ล้มเหลว: ' + e.message, 'err');
+  } finally {
+    setTimeout(function() {
+      if (btn) { btn.disabled = false; btn.innerHTML = '&#8644; Resync จาก PMS'; }
+    }, 6000);
+  }
+}
+
 document.getElementById('q').addEventListener('input', render);
 
 function render() {
@@ -962,6 +1177,7 @@ function render() {
 function cardHTML(r) {
   var pwd = hidden[r.roomID] ? '&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;' : esc(r.password || '(ไม่มี)');
   var eye = hidden[r.roomID] ? '&#128065;' : '&#128584;';
+  var overrideBadge = r.passwordOverride ? ' <span class="ovr-badge">กำหนดเอง</span>' : '';
   var rows = '';
   if (!r.guests.length) {
     rows = '<div style="color:#a0aec0;font-size:.85rem">ไม่มีข้อมูลผู้เข้าพัก</div>';
@@ -976,7 +1192,7 @@ function cardHTML(r) {
     }
   }
   var setBtn = r.guests.length > 1
-    ? '<button class="btn btn-blue" data-room="' + attr(r.roomID) + '" data-action="set">&#10003; ตั้งรหัสผ่านจากชื่อที่เลือก</button>'
+    ? '<button class="btn btn-blue" data-room="' + attr(r.roomID) + '" data-action="set">&#10003; ตั้งจากชื่อที่เลือก</button>'
     : '';
   var bk = r.bookRef ? '<div>' + esc(r.bookRef) + '</div>' : '';
   var dp = r.departDate ? '<div>เช็คเอาต์ ' + esc(r.departDate) + '</div>' : '';
@@ -986,10 +1202,14 @@ function cardHTML(r) {
     '<div class="sect-lbl">ผู้เข้าพัก (' + r.guests.length + ' คน)</div>' +
     '<div>' + rows + '</div>' +
     '<div class="pwd-row"><span class="pwd-lbl">รหัสผ่าน</span>' +
-    '<span class="pwd-val" id="pwd-' + attr(r.roomID) + '">' + pwd + '</span>' +
+    '<span class="pwd-val" id="pwd-' + attr(r.roomID) + '">' + pwd + '</span>' + overrideBadge +
     '<button class="pwd-eye" data-room="' + attr(r.roomID) + '" data-action="eye">' + eye + '</button></div>' +
+    '<div class="ovr-row"><input type="text" class="ovr-inp" id="ovr-' + attr(r.roomID) + '" data-room="' + attr(r.roomID) + '" placeholder="กำหนดรหัสผ่านเอง..." value="' + attr(r.passwordOverride || '') + '">' +
+    '<button class="btn btn-purple" data-room="' + attr(r.roomID) + '" data-action="setpwd">บันทึก</button>' +
+    (r.passwordOverride ? '<button class="btn btn-gray" data-room="' + attr(r.roomID) + '" data-action="clrpwd">ล้าง</button>' : '') +
+    '</div>' +
     '<div class="actions">' + setBtn +
-    '<button class="btn btn-orange" data-room="' + attr(r.roomID) + '" data-action="reset">&#8635; รีเซ็ตรหัสผ่าน</button></div>' +
+    '<button class="btn btn-orange" data-room="' + attr(r.roomID) + '" data-action="reset">&#8635; รีเซ็ต</button></div>' +
     '<div class="st-line" id="st-' + attr(r.roomID) + '"></div>' +
     '</div></div>';
 }
@@ -1015,6 +1235,8 @@ document.addEventListener('click', function(e) {
   if (action === 'eye') togglePwd(rid);
   else if (action === 'set') doSelect(rid);
   else if (action === 'reset') doReset(rid);
+  else if (action === 'setpwd') doSetPassword(rid, false);
+  else if (action === 'clrpwd') doSetPassword(rid, true);
 });
 
 function togglePwd(rid) {
@@ -1053,13 +1275,43 @@ async function doReset(rid) {
     var d = await resp.json();
     if (!d.ok) throw new Error(d.error || 'ไม่สำเร็จ');
     var r = rooms.find(function(x) { return x.roomID === rid; });
-    if (r && d.password) {
+    if (r) {
       r.password = d.password;
+      r.passwordOverride = '';
       var el = document.getElementById('pwd-' + rid);
       if (el) el.innerHTML = hidden[rid] ? '&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;' : esc(r.password);
+      var inp = document.getElementById('ovr-' + rid);
+      if (inp) inp.value = '';
     }
     setStatus(rid, 'ok', 'รีเซ็ตเรียบร้อย');
     toast('ห้อง ' + rid + ': รีเซ็ตเรียบร้อย', 'ok');
+    render();
+  } catch(e) { setStatus(rid, 'err', 'ล้มเหลว: ' + e.message); toast(e.message, 'err'); }
+}
+
+async function doSetPassword(rid, clear) {
+  var inp = document.getElementById('ovr-' + rid);
+  var pwd = clear ? '' : (inp ? inp.value.trim() : '');
+  if (!clear && !pwd) { toast('กรุณาใส่รหัสผ่าน', 'err'); return; }
+  setStatus(rid, 'busy', clear ? 'กำลังล้าง…' : 'กำลังบันทึก…');
+  try {
+    var resp = await fetch('/api/rooms/' + encodeURIComponent(rid) + '/password', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pwd})
+    });
+    var d = await resp.json();
+    if (!d.ok) throw new Error(d.error || 'ไม่สำเร็จ');
+    var r = rooms.find(function(x) { return x.roomID === rid; });
+    if (r) {
+      r.password = d.password;
+      r.passwordOverride = d.passwordOverride || '';
+      var el = document.getElementById('pwd-' + rid);
+      if (el) el.innerHTML = hidden[rid] ? '&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;' : esc(r.password);
+      if (inp) inp.value = r.passwordOverride;
+    }
+    setStatus(rid, 'ok', clear ? 'ล้างรหัสผ่านเรียบร้อย' : 'บันทึกรหัสผ่านเรียบร้อย');
+    toast('ห้อง ' + rid + ': ' + (clear ? 'ล้างรหัสผ่านเรียบร้อย' : 'บันทึกรหัสผ่านเรียบร้อย'), 'ok');
+    render();
   } catch(e) { setStatus(rid, 'err', 'ล้มเหลว: ' + e.message); toast(e.message, 'err'); }
 }
 
@@ -1369,6 +1621,66 @@ function setIBSGStatus(type, msg) {
   var cls = {ok:'conn-ok', err:'conn-err', dry:'conn-dry', busy:'conn-busy'}[type] || 'conn-busy';
   var icon = {ok:'&#9679;', err:'&#9675;', dry:'&#9679;', busy:'&#8230;'}[type] || '&#8230;';
   el.innerHTML = '<span class="conn-indicator ' + cls + '">' + icon + ' ' + esc(msg) + '</span>';
+}
+
+// ── license (IT only) ─────────────────────────────────────────────
+async function loadLicense() {
+  try {
+    var r = await fetch('/api/settings/license');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    renderLicenseStatus(await r.json());
+  } catch(e) { renderLicenseStatus({error: e.message}); }
+}
+
+function renderLicenseStatus(d) {
+  var banner = document.getElementById('lic-banner');
+  var icon = document.getElementById('lic-icon');
+  var txt = document.getElementById('lic-status-txt');
+  var details = document.getElementById('lic-details');
+  if (d.valid) {
+    banner.style.background = '#c6f6d5'; banner.style.color = '#276749';
+    icon.textContent = '✔'; txt.textContent = 'License ถูกต้อง';
+    document.getElementById('lic-licensee').textContent = d.licensee || '';
+    document.getElementById('lic-site').textContent = d.siteID || '';
+    document.getElementById('lic-issued').textContent = d.issued || '';
+    document.getElementById('lic-keymask').textContent = d.keyMask || '';
+    details.style.display = '';
+  } else {
+    banner.style.background = d.error && d.error.indexOf('ยังไม่ได้') >= 0 ? '#fefcbf' : '#fed7d7';
+    banner.style.color = d.error && d.error.indexOf('ยังไม่ได้') >= 0 ? '#744210' : '#9b2c2c';
+    icon.textContent = d.error && d.error.indexOf('ยังไม่ได้') >= 0 ? '⚠' : '✖';
+    txt.textContent = d.error || 'License ไม่ถูกต้อง';
+    details.style.display = 'none';
+  }
+}
+
+function toggleLicKey() {
+  var inp = document.getElementById('lic-key');
+  var eye = document.getElementById('lic-eye');
+  if (inp.type === 'password') { inp.type = 'text'; eye.innerHTML = '&#128065;'; }
+  else { inp.type = 'password'; eye.innerHTML = '&#128584;'; }
+}
+
+async function saveLicense() {
+  var key = document.getElementById('lic-key').value.trim();
+  if (!key) { toast('กรุณาใส่ license key', 'err'); return; }
+  var st = document.getElementById('lic-save-status');
+  st.textContent = 'กำลังบันทึก…'; st.style.color = '#744210';
+  try {
+    var r = await fetch('/api/settings/license', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: key})
+    });
+    var d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || 'ไม่สำเร็จ');
+    renderLicenseStatus(d);
+    st.textContent = 'บันทึก license เรียบร้อย'; st.style.color = '#276749';
+    document.getElementById('lic-key').value = '';
+    toast('บันทึก license key เรียบร้อย', 'ok');
+  } catch(e) {
+    st.textContent = 'ล้มเหลว: ' + e.message; st.style.color = '#9b2c2c';
+    toast(e.message, 'err');
+  }
 }
 
 // ── toast ─────────────────────────────────────────────────────────

@@ -58,3 +58,22 @@ func (s *PGSettingsStore) SaveIBSG(cfg IBSGSettings) error {
 	`, string(b))
 	return err
 }
+
+func (s *PGSettingsStore) LoadLicense() (string, error) {
+	var raw string
+	err := s.db.QueryRowContext(context.Background(),
+		`SELECT value FROM staysync_settings WHERE key = 'license_key'`,
+	).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return "", ErrSettingsNotFound
+	}
+	return raw, err
+}
+
+func (s *PGSettingsStore) SaveLicense(key string) error {
+	_, err := s.db.ExecContext(context.Background(), `
+		INSERT INTO staysync_settings (key, value) VALUES ('license_key', $1)
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+	`, key)
+	return err
+}

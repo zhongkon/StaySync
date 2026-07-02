@@ -6,15 +6,20 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/visioncyberport/staysync/internal/admin"
 	"github.com/visioncyberport/staysync/internal/gateway"
 	"github.com/visioncyberport/staysync/internal/ibsg"
+	"github.com/visioncyberport/staysync/internal/license"
 	"github.com/visioncyberport/staysync/internal/pg"
 	"github.com/visioncyberport/staysync/internal/poller"
+	"github.com/visioncyberport/staysync/internal/reporter"
 	"github.com/visioncyberport/staysync/internal/rezlynx"
 	"github.com/visioncyberport/staysync/internal/state"
 )
@@ -116,13 +121,14 @@ func main() {
 
 	adminAddr := env("ADMIN_ADDR", ":8080")
 	adminSrv := &admin.Server{
-		Registry:      registry,
-		Setter:        hotswap,
-		Logger:        logger,
-		UserStore:     userStore,
-		Sessions:      admin.NewSessionStore(),
-		SettingsStore: settingsStore,
-		AuditStore:    auditStore,
+		Registry:        registry,
+		Setter:          hotswap,
+		Logger:          logger,
+		UserStore:       userStore,
+		Sessions:        admin.NewSessionStore(),
+		SettingsStore:   settingsStore,
+		AuditStore:      auditStore,
+		LicenseVerifier: license.VerifyStaySyncKey,
 		PingIBSG: func(baseURL string) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -143,6 +149,7 @@ func main() {
 		}
 	}()
 
+	reconcileNow := make(chan struct{}, 1)
 	p := &poller.Poller{
 		Client:            client,
 		Adapter:           hotswap,
@@ -151,11 +158,54 @@ func main() {
 		Registry:          registry,
 		Interval:          interval,
 		ReconcileInterval: durEnv("RECONCILE_INTERVAL", 5*time.Minute),
+		ReconcileNow:      reconcileNow,
 		Logger:            logger,
+	}
+	adminSrv.TriggerResync = p.TriggerReconcile
+
+	// Build license monitor reporter — optional; nil when env vars are absent.
+	var rep *reporter.Reporter
+	if monURL := os.Getenv("MONITOR_URL"); monURL != "" {
+		licenseKey := os.Getenv("LICENSE_KEY")
+		if licenseKey == "" {
+			logger.Printf("WARNING: MONITOR_URL set but LICENSE_KEY missing — reporter disabled")
+		} else {
+			stateDir := env("MONITOR_STATE_DIR", "/data/monitor")
+			if err := os.MkdirAll(stateDir, 0700); err != nil {
+				logger.Printf("WARNING: cannot create monitor state dir %s: %v — reporter disabled", stateDir, err)
+			} else {
+				rep = reporter.New(reporter.Config{
+					BaseURL:    monURL,
+					LicenseKey: licenseKey,
+					AppVersion: "1.0.0",
+					InstanceID: reporter.Fingerprint("staysync", filepath.Join(stateDir, "machine_id")),
+					Hostname:   hostname(),
+					OS:         runtime.GOOS + "/" + runtime.GOARCH,
+					Interval:   durEnv("MONITOR_INTERVAL", 5*time.Minute),
+					TokenPath:  filepath.Join(stateDir, "monitor_token"),
+					Logf:       logger.Printf,
+					Metrics: func() map[string]any {
+						return map[string]any{
+							"rooms_active":    len(registry.Rooms()),
+							"checkins_total":  atomic.LoadInt64(&p.CheckinsTotal),
+							"checkouts_total": atomic.LoadInt64(&p.CheckoutsTotal),
+							"movements_total": atomic.LoadInt64(&p.MovementsTotal),
+							"reconcile_runs":  atomic.LoadInt64(&p.ReconcileRuns),
+							"ibsg_configured": ibsgCfg.BaseURL != "",
+						}
+					},
+				})
+				logger.Printf("license monitor reporter configured | url=%s", monURL)
+			}
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if rep != nil {
+		rep.Start(ctx) // runs in its own goroutine; fail-open
+	}
 
 	logger.Printf("starting StaySync | endpoint=%s interval=%s", endpoint, interval)
 	if err := p.Run(ctx); err != nil && err != context.Canceled {
@@ -216,4 +266,12 @@ func intEnv(key string, def int) int {
 		}
 	}
 	return def
+}
+
+func hostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return "unknown"
+	}
+	return h
 }

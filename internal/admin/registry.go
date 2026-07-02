@@ -13,15 +13,19 @@ type GuestInfo struct {
 
 // RoomEntry tracks every PMS guest for a room and which one the staff selected.
 type RoomEntry struct {
-	RoomID      string
-	BookRef     string
-	DepartDate  string
-	Guests      []GuestInfo
-	SelectedIdx int // index into Guests; 0 = first (default)
+	RoomID           string
+	BookRef          string
+	DepartDate       string
+	Guests           []GuestInfo
+	SelectedIdx      int    // index into Guests; 0 = first (default)
+	PasswordOverride string // if non-empty, used instead of selected guest's surname
 }
 
-// Password returns the iBSG password for this room (surname of the selected guest).
+// Password returns the effective iBSG password: override if set, otherwise the selected guest's surname.
 func (e *RoomEntry) Password() string {
+	if e.PasswordOverride != "" {
+		return e.PasswordOverride
+	}
 	if len(e.Guests) == 0 {
 		return ""
 	}
@@ -56,6 +60,7 @@ func (r *Registry) AddGuest(roomID, bookRef, forename, surname, departDate strin
 			BookRef:     bookRef,
 			DepartDate:  departDate,
 			SelectedIdx: 0,
+			// PasswordOverride intentionally cleared on new booking / reset
 		}
 		r.rooms[roomID] = entry
 	}
@@ -81,7 +86,7 @@ func (r *Registry) RemoveRoom(roomID string) {
 	r.mu.Unlock()
 }
 
-// MoveRoom carries the guest list from oldRoomID to newRoomID.
+// MoveRoom carries the guest list and override from oldRoomID to newRoomID.
 func (r *Registry) MoveRoom(oldRoomID, newRoomID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -98,19 +103,13 @@ func (r *Registry) Rooms() []RoomEntry {
 	defer r.mu.RUnlock()
 	out := make([]RoomEntry, 0, len(r.rooms))
 	for _, e := range r.rooms {
-		out = append(out, RoomEntry{
-			RoomID:      e.RoomID,
-			BookRef:     e.BookRef,
-			DepartDate:  e.DepartDate,
-			SelectedIdx: e.SelectedIdx,
-			Guests:      append([]GuestInfo(nil), e.Guests...),
-		})
+		out = append(out, copyEntry(e))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].RoomID < out[j].RoomID })
 	return out
 }
 
-// SetSelected updates the selected guest index and returns a snapshot of the entry.
+// SetSelected clears any override and updates the selected guest index; returns a snapshot.
 func (r *Registry) SetSelected(roomID string, idx int) (*RoomEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -119,13 +118,31 @@ func (r *Registry) SetSelected(roomID string, idx int) (*RoomEntry, bool) {
 		return nil, false
 	}
 	entry.SelectedIdx = idx
-	return &RoomEntry{
-		RoomID:      entry.RoomID,
-		BookRef:     entry.BookRef,
-		DepartDate:  entry.DepartDate,
-		SelectedIdx: entry.SelectedIdx,
-		Guests:      append([]GuestInfo(nil), entry.Guests...),
-	}, true
+	entry.PasswordOverride = "" // selecting a guest clears any manual override
+	cp := copyEntry(entry)
+	return &cp, true
+}
+
+// SetPasswordOverride sets (or clears when empty) a manual password for a room.
+func (r *Registry) SetPasswordOverride(roomID, override string) (*RoomEntry, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.rooms[roomID]
+	if !ok {
+		return nil, false
+	}
+	entry.PasswordOverride = override
+	cp := copyEntry(entry)
+	return &cp, true
+}
+
+// ClearOverride removes any manual password override (used by reset).
+func (r *Registry) ClearOverride(roomID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.rooms[roomID]; ok {
+		e.PasswordOverride = ""
+	}
 }
 
 // Get returns a snapshot of one room entry.
@@ -136,11 +153,17 @@ func (r *Registry) Get(roomID string) (*RoomEntry, bool) {
 	if !ok {
 		return nil, false
 	}
-	return &RoomEntry{
-		RoomID:      e.RoomID,
-		BookRef:     e.BookRef,
-		DepartDate:  e.DepartDate,
-		SelectedIdx: e.SelectedIdx,
-		Guests:      append([]GuestInfo(nil), e.Guests...),
-	}, true
+	cp := copyEntry(e)
+	return &cp, true
+}
+
+func copyEntry(e *RoomEntry) RoomEntry {
+	return RoomEntry{
+		RoomID:           e.RoomID,
+		BookRef:          e.BookRef,
+		DepartDate:       e.DepartDate,
+		SelectedIdx:      e.SelectedIdx,
+		PasswordOverride: e.PasswordOverride,
+		Guests:           append([]GuestInfo(nil), e.Guests...),
+	}
 }
