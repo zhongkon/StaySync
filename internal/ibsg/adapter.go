@@ -3,6 +3,8 @@ package ibsg
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,10 +22,24 @@ import (
 // Auth note: the iBSG API authorises by source-IP allowlist (a 401 means the
 // requesting host is not permitted), NOT by token. The host running this
 // service must be added to the iBSG API access list.
+//
+// Firmware behaviour (proven on production 2026-07-11, Royal Phuket City):
+//   - PUT /manager/account/ does NOT work — returns 404 INVALID RESOURCE OR
+//     ACTION even when the account exists. All state changes use PATCH.
+//   - PATCH is a state-CHANGE command: if the requested state equals the
+//     current state it returns 409 "already in specify state" and the passwd
+//     in that request is NOT applied.
+//   - Therefore a password is set reliably only via a two-step toggle:
+//     PATCH {state:false, passwd} then PATCH {state:true, passwd} — the second
+//     step is always a real state change, so the password is guaranteed applied.
+//   - Max devices per user is configured in the policy on the iBSG admin page,
+//     not via the account API (Concurrent below is kept for the admin UI but
+//     is not sent to iBSG).
+//   - expire is a "YYYY-MM-DD" date string.
 type Config struct {
 	BaseURL    string // e.g. http://10.x.x.x/api  (trailing slash trimmed)
 	Policy     string // iBSG policy name assigned to new room accounts
-	Concurrent int    // max simultaneous devices per room (0 = omit / use policy default)
+	Concurrent int    // informational only — device limit lives in the iBSG policy
 	Logger     *log.Logger
 }
 
@@ -40,13 +56,11 @@ func New(cfg Config) *Adapter {
 	}
 }
 
-// Authorize creates (or reactivates) an iBSG account for the room.
+// Authorize creates (or re-enables) an iBSG account for the room.
 //
 //	login  = room number
 //	passwd = guest surname  (the "room number + surname" captive-portal pattern)
-//	expire = end-of-DepartDate Unix timestamp (safety net; checkout movement also revokes)
-//
-// Adjust the credential scheme to match how your iBSG portal collects login fields.
+//	expire = DepartDate (safety net; checkout movement also revokes)
 func (a *Adapter) Authorize(ctx context.Context, g state.Guest) error {
 	login := sanitize(g.RoomID, 24)
 	if len(login) < 3 {
@@ -57,30 +71,49 @@ func (a *Adapter) Authorize(ctx context.Context, g state.Guest) error {
 	if passwd == "" {
 		passwd = sanitize(g.BookRef, 24)
 	}
-	expire := departExpire(g.DepartDate)
 
-	status, body, err := a.create(ctx, login, passwd, expire)
+	status, body, err := a.create(ctx, login, passwd, expireDate(g.DepartDate))
 	if err != nil {
 		return err
 	}
 	switch status {
-	case http.StatusCreated: // 201 — new account
+	case http.StatusOK, http.StatusCreated: // new account — passwd set by POST
+		// Default state after create varies by firmware; make sure it is active.
+		// 409 here means "already active" which is exactly what we want.
+		st, b, err := a.patchState(ctx, login, true, passwd)
+		if err != nil {
+			return err
+		}
+		if !patchOK(st) {
+			return fmt.Errorf("ibsg activate room=%s: http %d: %s", login, st, b)
+		}
 		return nil
-	case http.StatusConflict: // 409 — account exists (room turnover): reactivate + refresh passwd
-		return a.setState(ctx, login, true, passwd, expire)
+	case http.StatusConflict: // account exists (room turnover) — set passwd via toggle
+		return a.togglePassword(ctx, login, passwd)
 	default:
 		return fmt.Errorf("ibsg create room=%s: http %d: %s", login, status, body)
 	}
 }
 
-// Revoke deactivates the room account and best-effort kicks any live sessions.
+// Revoke deactivates the room account (scrambling the password so the old
+// credentials are useless) and best-effort kicks any live sessions.
+// A 409 "already in specify state" means the account is already disabled —
+// treated as success so checkout can be retried safely.
 func (a *Adapter) Revoke(ctx context.Context, roomID string) error {
 	login := sanitize(roomID, 24)
 	if len(login) < 3 {
 		return nil
 	}
-	if err := a.setState(ctx, login, false, "", 0); err != nil {
+	status, body, err := a.patchState(ctx, login, false, scramblePasswd())
+	if err != nil {
 		return err
+	}
+	if status == http.StatusNotFound { // no such account — nothing to revoke
+		a.cfg.Logger.Printf("ibsg: revoke room=%s: no account (404), skipping", login)
+		return nil
+	}
+	if !patchOK(status) {
+		return fmt.Errorf("ibsg revoke room=%s: http %d: %s", login, status, body)
 	}
 	// Best-effort: drop currently connected devices so internet stops immediately.
 	sessions, err := a.onlineByLogin(ctx, login)
@@ -99,15 +132,16 @@ func (a *Adapter) Revoke(ctx context.Context, roomID string) error {
 	return nil
 }
 
-// SetPassword updates the password for an existing room account without revoking
-// the session — used by the admin UI when a different guest name is selected.
+// SetPassword updates the password for an existing room account — used by the
+// admin UI when a different guest name is selected or an override is set.
+// The firmware only applies a password on an accepted state change, so this
+// always runs the disable→enable toggle and the account ends up active.
 func (a *Adapter) SetPassword(ctx context.Context, roomID, password string) error {
 	login := sanitize(roomID, 24)
 	if len(login) < 3 {
 		return nil
 	}
-	passwd := sanitize(password, 24)
-	return a.setState(ctx, login, true, passwd, 0)
+	return a.togglePassword(ctx, login, sanitize(password, 24))
 }
 
 // Ping verifies reachability + host allowlisting via GET /manager/policy/.
@@ -125,22 +159,42 @@ func (a *Adapter) Ping(ctx context.Context) error {
 	return nil
 }
 
-func (a *Adapter) create(ctx context.Context, login, passwd string, expire int64) (int, string, error) {
+// togglePassword sets a password via the proven two-step toggle:
+// PATCH {state:false, passwd} then PATCH {state:true, passwd}.
+// Step 1 may return 409 if the account is already inactive (passwd not applied
+// there — fine, step 2 applies it). Step 2 is then always a real state change.
+func (a *Adapter) togglePassword(ctx context.Context, login, passwd string) error {
+	st, body, err := a.patchState(ctx, login, false, passwd)
+	if err != nil {
+		return err
+	}
+	if !patchOK(st) {
+		return fmt.Errorf("ibsg toggle(step1 disable) login=%s: http %d: %s", login, st, body)
+	}
+	st, body, err = a.patchState(ctx, login, true, passwd)
+	if err != nil {
+		return err
+	}
+	if st == http.StatusOK || st == http.StatusNoContent {
+		return nil
+	}
+	return fmt.Errorf("ibsg toggle(step2 enable) login=%s: http %d: %s", login, st, body)
+}
+
+func (a *Adapter) create(ctx context.Context, login, passwd, expire string) (int, string, error) {
 	payload := map[string]any{
 		"policy": a.cfg.Policy,
 		"login":  login,
 		"passwd": passwd,
+		"mac":    "",
 	}
-	if a.cfg.Concurrent > 0 {
-		payload["concurrent"] = a.cfg.Concurrent
-	}
-	if expire > 0 {
+	if expire != "" {
 		payload["expire"] = expire
 	}
 	return a.do(ctx, http.MethodPost, "/manager/account/", payload)
 }
 
-func (a *Adapter) setState(ctx context.Context, login string, active bool, passwd string, expire int64) error {
+func (a *Adapter) patchState(ctx context.Context, login string, active bool, passwd string) (int, string, error) {
 	payload := map[string]any{
 		"login": login,
 		"state": active,
@@ -148,17 +202,13 @@ func (a *Adapter) setState(ctx context.Context, login string, active bool, passw
 	if passwd != "" {
 		payload["passwd"] = passwd
 	}
-	if expire > 0 {
-		payload["expire"] = expire
-	}
-	status, body, err := a.do(ctx, http.MethodPut, "/manager/account/", payload)
-	if err != nil {
-		return err
-	}
-	if status == http.StatusOK || status == http.StatusNoContent {
-		return nil
-	}
-	return fmt.Errorf("ibsg setState login=%s active=%v: http %d: %s", login, active, status, body)
+	return a.do(ctx, http.MethodPatch, "/manager/account/", payload)
+}
+
+// patchOK reports whether a PATCH result achieved the desired state:
+// 200/204 = changed, 409 = already in that state (goal already met).
+func patchOK(status int) bool {
+	return status == http.StatusOK || status == http.StatusNoContent || status == http.StatusConflict
 }
 
 type onlineUser struct {
@@ -226,17 +276,27 @@ func (a *Adapter) do(ctx context.Context, method, path string, payload any) (int
 	return resp.StatusCode, strings.TrimSpace(string(b)), nil
 }
 
-// departExpire converts a YYYY-MM-DD checkout date to a Unix timestamp at
-// end-of-day UTC, used as the iBSG account expiry safety net.
-func departExpire(date string) int64 {
+// expireDate validates a YYYY-MM-DD checkout date used as the iBSG account
+// expiry safety net; returns "" (omit) when absent or malformed.
+func expireDate(date string) string {
 	if date == "" {
-		return 0
+		return ""
 	}
-	t, err := time.Parse("2006-01-02", date)
-	if err != nil {
-		return 0
+	if _, err := time.Parse("2006-01-02", date); err != nil {
+		return ""
 	}
-	return t.UTC().Add(24*time.Hour - time.Second).Unix()
+	return date
+}
+
+// scramblePasswd returns a random password used when disabling an account at
+// checkout, so the departed guest's surname no longer works if the account is
+// ever re-enabled without a fresh check-in.
+func scramblePasswd() string {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		return "x-" + fmt.Sprint(time.Now().UnixNano()%1e8)
+	}
+	return "x-" + hex.EncodeToString(b)
 }
 
 // sanitize trims and rune-safely caps a string at max characters.
